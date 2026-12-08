@@ -3,6 +3,7 @@ const http = require('http');
 const cors = require('cors');
 const crypto = require('crypto');
 const path = require('path');
+const fs = require('fs');
 const { Server } = require('socket.io');
 
 const app = express();
@@ -11,6 +12,10 @@ const httpServer = http.createServer(app);
 const io = new Server(httpServer, { cors: { origin: '*', methods: ['GET', 'POST'] } });
 const PORT = process.env.PORT || 3001;
 const rooms = new Map();
+const STORE_FILE = path.join(__dirname, 'belot-rooms.json');
+const turnTimers = new Map();
+function saveRooms(){ try { fs.writeFileSync(STORE_FILE, JSON.stringify([...rooms.values()].map(r=>({...r, players:r.players.map(p=>({...p,socketId:null,connected:false}))}))), 'utf8'); } catch(e){ console.error('Не удалось сохранить комнаты:',e.message); } }
+try { if(fs.existsSync(STORE_FILE)){ for(const r of JSON.parse(fs.readFileSync(STORE_FILE,'utf8'))){ for(const p of r.players){p.socketId=null;p.connected=false;} rooms.set(r.code,r); } } } catch(e){ console.error('Не удалось восстановить комнаты:',e.message); }
 
 const SUITS = ['clubs', 'diamonds', 'hearts', 'spades'];
 const SUIT_SYMBOLS = { clubs:'♣', diamonds:'♦', hearts:'♥', spades:'♠' };
@@ -52,7 +57,7 @@ function publicPlayer(room,p,viewerId){
 function publicGame(room,viewerId){
   const g=room.game, me=player(room,viewerId);
   return {phase:g.phase,roundNumber:g.roundNumber,dealerId:g.dealerId,turnPlayerId:g.turnPlayerId,
-    trump:g.trump,trumpCard:g.trumpCard,offeredSuit:g.offeredSuit,trumpChooserId:g.trumpChooserId,autoTrump:Boolean(g.autoTrump),dealAnimation:g.dealAnimation||null,
+    trump:g.trump,trumpCard:g.trumpCard,offeredSuit:g.offeredSuit,trumpChooserId:g.trumpChooserId,autoTrump:Boolean(g.autoTrump),dealAnimation:g.dealAnimation||null,turnDeadline:g.turnDeadline||null,
     biddingRound:g.biddingRound,bidHistory:g.bidHistory,table:g.table,trickNumber:g.trickNumber,
     trickLeaderId:g.trickLeaderId,lastTrickWinnerId:g.lastTrickWinnerId,lastTrickPoints:g.lastTrickPoints,
     roundScores:g.roundScores,roundDisplayScores:g.roundDisplayScores||{},matchScores:g.matchScores,matchBiles:g.matchBiles||{},roundTeamScores:g.roundTeamScores,matchTeamScores:g.matchTeamScores,matchTeamBiles:g.matchTeamBiles||{1:0,2:0},announcements:g.announcements||[],
@@ -64,7 +69,7 @@ function publicRoom(room,viewerId){
     maxPlayers:config(room).maxPlayers,target:101,started:room.started,
     players:room.players.map(p=>publicPlayer(room,p,viewerId)),game:room.game?publicGame(room,viewerId):null};
 }
-function emitRoom(room){ for(const p of room.players) if(p.socketId) io.to(p.socketId).emit('room-state',publicRoom(room,p.id)); }
+function emitRoom(room){ saveRooms(); for(const p of room.players) if(p.socketId) io.to(p.socketId).emit('room-state',publicRoom(room,p.id)); }
 function err(socket,msg,cb){ const r={success:false,message:msg}; if(typeof cb==='function')cb(r); socket.emit('error-message',{message:msg}); }
 function fromSocket(socket){ for(const room of rooms.values()){ const p=room.players.find(x=>x.socketId===socket.id); if(p)return {room,p}; } return null; }
 
@@ -98,6 +103,66 @@ function trickWinner(room){
     if(a.suit===b.suit&&strength(b,g.trump)>strength(a,g.trump))win=x;
   }
   return win.playerId;
+}
+
+function clearTurnTimer(room){ const t=turnTimers.get(room.code); if(t)clearTimeout(t); turnTimers.delete(room.code); if(room.game)room.game.turnDeadline=null; }
+function applyBidChoice(room,p,choice,automatic=false){
+  const g=room.game;
+  if(!g||g.phase!=='bidding'||g.turnPlayerId!==p.id)return false;
+  g.bidHistory.push({playerId:p.id,round:g.biddingRound,choice,automatic});
+  const n=room.players.length;
+  if(choice!=='pass'&&choice!=='auto'){
+    g.trump=choice;g.trumpChooserId=p.id;clearTurnTimer(room);finishDeal(room);return true;
+  }
+  if(g.biddingRound===1&&g.bidHistory.filter(x=>x.round===1).length===n){g.biddingRound=2;g.turnPlayerId=nextId(room,g.dealerId);}
+  else if(g.biddingRound===2&&g.bidHistory.filter(x=>x.round===2).length===n){g.biddingRound=3;g.turnPlayerId=nextId(room,g.dealerId);}
+  else if(g.biddingRound===3&&g.bidHistory.filter(x=>x.round===3).length===n){
+    // Защита от зависания: если все пропустили, автоматически выбираем первую
+    // масть, отличную от первоначально предложенной.
+    const fallback=SUITS.find(s=>s!==g.offeredSuit)||SUITS[0];
+    g.trump=fallback;g.trumpChooserId=room.players.find(x=>x.id===g.dealerId)?.id||room.players[0].id;
+    clearTurnTimer(room);finishDeal(room);return true;
+  } else g.turnPlayerId=nextId(room,p.id);
+  scheduleTurn(room);return true;
+}
+function scheduleTurn(room){
+  clearTurnTimer(room);
+  const g=room.game;
+  if(!g||!g.turnPlayerId||g.trickResolving||!['playing','bidding'].includes(g.phase))return;
+  g.turnDeadline=Date.now()+15000;
+  const expectedPlayer=g.turnPlayerId, expectedRound=g.roundNumber, expectedTrick=g.trickNumber, expectedPhase=g.phase, expectedBidRound=g.biddingRound;
+  const timer=setTimeout(()=>{
+    const live=room.game;
+    if(!live||live.phase!==expectedPhase||live.turnPlayerId!==expectedPlayer||live.roundNumber!==expectedRound||live.trickNumber!==expectedTrick||live.biddingRound!==expectedBidRound||live.trickResolving)return;
+    const p=player(room,expectedPlayer);if(!p)return;
+    if(expectedPhase==='bidding'){
+      // Если игрок не выбрал козырь за 15 секунд, сервер сам выбирает
+      // допустимую масть: в первом круге — открытую, далее — любую другую.
+      const choice=live.biddingRound===1
+        ? live.offeredSuit
+        : (SUITS.find(s=>s!==live.offeredSuit)||SUITS[0]);
+      applyBidChoice(room,p,choice,true);
+      emitRoom(room);
+      return;
+    }
+    const legal=legalCards(room,p);if(!legal.length)return;
+    const chosen=legal[crypto.randomInt(legal.length)];playCardFor(room,p,chosen.id,true);
+  },15000);
+  turnTimers.set(room.code,timer);
+}
+function playCardFor(room,p,cardId,automatic=false){
+  const g=room.game, idx=p.hand.findIndex(c=>c.id===cardId);
+  if(idx<0)return false;
+  const legal=legalCards(room,p);
+  if(!legal.some(c=>c.id===cardId))return false;
+  clearTurnTimer(room);
+  const [card]=p.hand.splice(idx,1);
+  if(card.suit===g.trump)p.trumpPlayed=true;
+  g.table.push({playerId:p.id,card});
+  if(g.table.length===room.players.length)finishTrick(room);
+  else { g.turnPlayerId=nextId(room,p.id); scheduleTurn(room); }
+  emitRoom(room);
+  return true;
 }
 
 function cardLabel(c){ return `${c.rank}${SUIT_SYMBOLS[c.suit]}`; }
@@ -278,7 +343,7 @@ function revealTurnedCard(room){
     }else{
       g2.phase='bidding';
       g2.dealAnimation={stage:'bidding',startedAt:Date.now(),duration:0,recipientId:null,cardId:g2.trumpCard.id};
-      emitRoom(room);
+      scheduleTurn(room);emitRoom(room);
     }
   },1300);
 }
@@ -324,6 +389,7 @@ function finishDeal(room){
   g.lastTrickWinnerId=null;
   g.lastTrickPoints=0;
   calcCombos(room);
+  scheduleTurn(room);
   emitRoom(room);
   setTimeout(()=>{
     if(!room.game||room.game.phase!=='playing')return;
@@ -347,9 +413,16 @@ function finishTrick(room){
   const g=room.game,winnerId=trickWinner(room),pts=g.table.reduce((s,x)=>s+cardPoints(x.card,g.trump),0)+(room.players.every(p=>p.hand.length===0)?10:0);
   addRoundScore(room,winnerId,pts);
   const winner=player(room,winnerId); if(winner)winner.tricksWon=(winner.tricksWon||0)+1;
-  g.lastTrickWinnerId=winnerId;g.lastTrickPoints=pts;
-  if(room.players.every(p=>p.hand.length===0)){finalizeRound(room);return;}
-  g.table=[];g.trickNumber++;g.trickLeaderId=winnerId;g.turnPlayerId=winnerId;
+  g.lastTrickWinnerId=winnerId;g.lastTrickPoints=pts;g.trickResolving=true;g.turnDeadline=null;clearTurnTimer(room);
+  const last=room.players.every(p=>p.hand.length===0);
+  emitRoom(room);
+  setTimeout(()=>{
+    if(!room.game||!room.game.trickResolving)return;
+    g.trickResolving=false;
+    if(last){ finalizeRound(room); emitRoom(room); return; }
+    g.table=[];g.trickNumber++;g.trickLeaderId=winnerId;g.turnPlayerId=winnerId;
+    scheduleTurn(room);emitRoom(room);
+  },2000);
 }
 function roundToBiles(points){
   // Каждые 10 очков дают 1 бель.
@@ -397,6 +470,41 @@ function finalizeRound(room){
 
   for(const p of room.players)g.roundScores[p.id]=(g.roundScores[p.id]||0)+(p.combinationPoints||0);
 
+  // Болт: если заказавший козырь игрок/команда проиграл(а), все очки раздачи получает соперник.
+  const chooser=player(room,g.trumpChooserId);
+  if(chooser){
+    if(config(room).teams){
+      const totals={1:0,2:0};
+      for(const p of room.players)totals[p.team]+=g.roundScores[p.id]||0;
+      const losing=chooser.team, winning=losing===1?2:1;
+      if(totals[losing]<totals[winning]){
+        const all=totals[1]+totals[2];g.roundTeamScores[losing]=0;g.roundTeamScores[winning]=all;
+        for(const p of room.players)g.roundScores[p.id]=p.team===winning?all/room.players.filter(x=>x.team===winning).length:0;
+        g.boltTeam=losing;
+      }
+    }else if(room.mode==='1v1'){
+      const opponent=room.players.find(p=>p.id!==chooser.id);
+      if(opponent&&(g.roundScores[chooser.id]||0)<(g.roundScores[opponent.id]||0)){
+        const all=(g.roundScores[chooser.id]||0)+(g.roundScores[opponent.id]||0);
+        g.roundScores[chooser.id]=0;g.roundScores[opponent.id]=all;g.boltPlayerId=chooser.id;
+      }
+    }
+  }
+
+  // В режиме на троих применяем схему Belot.md: два незаказавших получают свои били,
+  // заказавший получает остаток от общего фонда 18 биль.
+  if(room.mode==='3p' && chooser && !hasAnnouncedCombos(room)){
+    const others=room.players.filter(p=>p.id!==chooser.id);
+    let awarded=0;
+    for(const p of others){ const b=roundToBiles(Math.max(0,g.roundScores[p.id]||0)); g.roundScores[p.id]=b; awarded+=b; }
+    g.roundScores[chooser.id]=Math.max(0,18-awarded);
+  }
+
+  // Отображаемые очки тоже должны отражать перенос при болте.
+  for(const p of room.players){
+    const raw=Number(g.roundScores[p.id]||0);
+    p.roundPoints=Math.max(0,raw-(p.combinationPoints||0));
+  }
   // Отдельно сохраняем пользовательский показатель именно этой раздачи.
   g.roundDisplayScores={};
   for(const p of room.players)g.roundDisplayScores[p.id]=roundDisplayScore(p);
@@ -410,8 +518,14 @@ function finalizeRound(room){
   if(!hasAnnouncedCombos(room)){
     if(config(room).teams){
       g.roundTeamScores={1:0,2:0};
-      for(const p of room.players)g.roundTeamScores[p.team]+=roundToBiles(g.roundScores[p.id]||0);
-    } else {
+      if(g.boltTeam){
+        const winning=g.boltTeam===1?2:1;
+        const rawTotal=room.players.reduce((sum,p)=>sum+Math.max(0,g.roundScores[p.id]||0),0);
+        g.roundTeamScores[winning]=roundToBiles(rawTotal);
+      } else {
+        for(const p of room.players)g.roundTeamScores[p.team]+=roundToBiles(g.roundScores[p.id]||0);
+      }
+    } else if(room.mode!=='3p') {
       for(const p of room.players)g.roundScores[p.id]=roundToBiles(g.roundScores[p.id]||0);
     }
   }
@@ -477,18 +591,22 @@ app.get(/.*/, (req,res,next)=>{
 });
 
 io.on('connection',socket=>{
+  socket.on('resume-room',(data={},cb)=>{
+    for(const room of rooms.values()){const p=room.players.find(x=>x.resumeToken&&x.resumeToken===data.token);if(!p)continue;const old=p.socketId;if(old&&old!==socket.id)io.sockets.sockets.get(old)?.disconnect(true);p.socketId=socket.id;p.connected=true;socket.join(room.code);if(typeof cb==='function')cb({success:true,room:publicRoom(room,p.id),playerId:p.id,resumeToken:p.resumeToken});emitRoom(room);return;}
+    if(typeof cb==='function')cb({success:false,message:'Сохранённая игровая комната не найдена.'});
+  });
   socket.on('create-room',(data={},cb)=>{
     const mode=['1v1','3p','2v2'].includes(data.mode)?data.mode:'2v2', cfg=modeConfig(mode);
-    const p={id:id(),socketId:socket.id,name:normalizeName(data.name),owner:true,seat:0,team:teamForSeat({mode},0),connected:true,hand:[],roundPoints:0,combinationPoints:0,announcedPoints:0,tricksWon:0,trumpPlayed:false,matchScore:0};
+    const p={id:id(),resumeToken:String(data.resumeToken||crypto.randomBytes(24).toString('hex')),socketId:socket.id,name:normalizeName(data.name),owner:true,seat:0,team:teamForSeat({mode},0),connected:true,hand:[],roundPoints:0,combinationPoints:0,announcedPoints:0,tricksWon:0,trumpPlayed:false,matchScore:0};
     const room={code:roomCode(),name:String(data.roomName||'Новая игра').trim().slice(0,32)||'Новая игра',password:String(data.password||'').trim(),mode,started:false,players:[p],game:null,matchScores:{},matchTeamScores:{1:0,2:0}};
-    rooms.set(room.code,room);socket.join(room.code);if(typeof cb==='function')cb({success:true,room:publicRoom(room,p.id),playerId:p.id});emitRoom(room);
+    rooms.set(room.code,room);socket.join(room.code);if(typeof cb==='function')cb({success:true,room:publicRoom(room,p.id),playerId:p.id,resumeToken:p.resumeToken});emitRoom(room);
   });
   socket.on('join-room',(data={},cb)=>{
     const room=rooms.get(String(data.code||'').trim());if(!room)return err(socket,'Комната не найдена.',cb);const cfg=modeConfig(room.mode);
     if(room.started)return err(socket,'Игра уже началась.',cb);if(room.players.length>=cfg.maxPlayers)return err(socket,`В комнате уже ${cfg.maxPlayers} игроков.`,cb);
     if(room.password&&String(data.password||'')!==room.password)return err(socket,'Неверный пароль комнаты.',cb);
-    const seat=room.players.length,p={id:id(),socketId:socket.id,name:normalizeName(data.name),owner:false,seat,team:teamForSeat(room,seat),connected:true,hand:[],roundPoints:0,combinationPoints:0,announcedPoints:0,tricksWon:0,trumpPlayed:false,matchScore:0};
-    room.players.push(p);socket.join(room.code);if(typeof cb==='function')cb({success:true,room:publicRoom(room,p.id),playerId:p.id});emitRoom(room);
+    const seat=room.players.length,p={id:id(),resumeToken:String(data.resumeToken||crypto.randomBytes(24).toString('hex')),socketId:socket.id,name:normalizeName(data.name),owner:false,seat,team:teamForSeat(room,seat),connected:true,hand:[],roundPoints:0,combinationPoints:0,announcedPoints:0,tricksWon:0,trumpPlayed:false,matchScore:0};
+    room.players.push(p);socket.join(room.code);if(typeof cb==='function')cb({success:true,room:publicRoom(room,p.id),playerId:p.id,resumeToken:p.resumeToken});emitRoom(room);
   });
   socket.on('start-game',(data,cb)=>{
     const f=fromSocket(socket);if(!f)return err(socket,'Вы не в комнате.',cb);const cfg=config(f.room);
@@ -503,27 +621,22 @@ io.on('connection',socket=>{
       if(g.biddingRound===3&&choice==='pass')return err(socket,'В третьем круге нужно выбрать масть.',cb);
       if(g.biddingRound===1&&choice!=='pass'&&choice!==g.offeredSuit)return err(socket,'В первом круге можно взять только предложенную масть.',cb);
       if((g.biddingRound===2||g.biddingRound===3)&&choice!=='pass'&&choice===g.offeredSuit)return err(socket,'Эта масть уже была предложена и от неё отказались. Выберите другую масть.',cb);
-      g.bidHistory.push({playerId:p.id,round:g.biddingRound,choice});
-      const n=room.players.length;
-      if(choice!=='pass'){g.trump=choice;g.trumpChooserId=p.id;finishDeal(room);}
-      else if(g.biddingRound===1&&g.bidHistory.filter(x=>x.round===1).length===n){g.biddingRound=2;g.turnPlayerId=nextId(room,g.dealerId);}
-      else if(g.biddingRound===2&&g.bidHistory.filter(x=>x.round===2).length===n){g.biddingRound=3;g.turnPlayerId=nextId(room,g.dealerId);}
-      else g.turnPlayerId=nextId(room,p.id);
+      clearTurnTimer(room);
+      applyBidChoice(room,p,choice);
       if(typeof cb==='function')cb({success:true});emitRoom(room);return;
     }
     if(data.action==='announce-combination'){const r=announceCombo(room,p,data.combinationId);if(typeof cb==='function')cb(r);if(r.success)emitRoom(room);return;}
     if(data.action==='play-card'){
       if(g.phase!=='playing')return err(socket,'Сначала нужно завершить выбор козыря.',cb);if(g.turnPlayerId!==p.id)return err(socket,'Сейчас ход другого игрока.',cb);
-      const idx=p.hand.findIndex(c=>c.id===data.cardId);if(idx<0)return err(socket,'Этой карты нет у вас.',cb);const legal=legalCards(room,p);if(!legal.some(c=>c.id===data.cardId))return err(socket,'Эту карту сейчас нельзя положить по правилам.',cb);
-      const [card]=p.hand.splice(idx,1);
-      if(card.suit===g.trump)p.trumpPlayed=true;
-      g.table.push({playerId:p.id,card});if(g.table.length===room.players.length)finishTrick(room);else g.turnPlayerId=nextId(room,p.id);
-      if(typeof cb==='function')cb({success:true});emitRoom(room);return;
+      if(!playCardFor(room,p,data.cardId))return err(socket,'Эту карту сейчас нельзя положить по правилам.',cb);
+      if(typeof cb==='function')cb({success:true});return;
     }
     err(socket,'Неизвестное действие.',cb);
   });
   socket.on('leave-room',()=>{const f=fromSocket(socket);if(!f)return;removePlayer(f.room,f.p.id);socket.leave(f.room.code);if(rooms.has(f.room.code))emitRoom(f.room);});
-  socket.on('disconnect',()=>{const f=fromSocket(socket);if(!f)return;removePlayer(f.room,f.p.id);if(rooms.has(f.room.code))emitRoom(f.room);});
+  socket.on('disconnect',()=>{const f=fromSocket(socket);if(!f)return;f.p.connected=false;f.p.socketId=null;emitRoom(f.room);});
 });
+
+for(const room of rooms.values()){ if(['playing','bidding'].includes(room.game?.phase)) scheduleTurn(room); }
 
 httpServer.listen(PORT,'0.0.0.0',()=>console.log(`Belot server listening on port ${PORT}`));

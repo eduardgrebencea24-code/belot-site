@@ -625,3 +625,8 @@
   .mode-3p .table-cards,
   .mode-2v2 .table-cards{transform:translateX(24px);}
 }
+
+/* Исправления интерфейса: козырь не перекрывает карты, таймер заметен. */
+.trump-chip,.mode-1v1 .trump-chip{position:absolute;left:50%;top:-30px;transform:translateX(-50%);margin:0;z-index:26;white-space:nowrap;}
+.turn-timer{display:inline-block;margin-left:10px;padding:4px 8px;border-radius:7px;background:#38251a;border:1px solid #94643a;color:#ffd28a;font-size:11px;font-weight:800;font-variant-numeric:tabular-nums;}
+.bid-countdown{display:inline-flex;align-items:center;gap:5px;margin-left:10px;padding:5px 8px;border:1px solid #94643a;border-radius:7px;background:#38251a;color:#ffd28a;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}.bid-countdown b{color:#fff;font-size:14px}
