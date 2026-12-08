@@ -630,3 +630,22 @@
 .trump-chip,.mode-1v1 .trump-chip{position:absolute;left:50%;top:-30px;transform:translateX(-50%);margin:0;z-index:26;white-space:nowrap;}
 .turn-timer{display:inline-block;margin-left:10px;padding:4px 8px;border-radius:7px;background:#38251a;border:1px solid #94643a;color:#ffd28a;font-size:11px;font-weight:800;font-variant-numeric:tabular-nums;}
 .bid-countdown{display:inline-flex;align-items:center;gap:5px;margin-left:10px;padding:5px 8px;border:1px solid #94643a;border-radius:7px;background:#38251a;color:#ffd28a;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}.bid-countdown b{color:#fff;font-size:14px}
+
+
+/* Общий таймер хода, одинаково видимый всем игрокам */
+.shared-turn-timer{
+  position:relative;display:flex;align-items:center;gap:9px;min-height:44px;
+  padding:7px 14px;margin:0 0 7px;border:1px solid #9b7838;border-radius:11px;
+  background:linear-gradient(100deg,#302516,#171d21 70%);color:#f6df9a;
+  box-shadow:0 5px 18px #0005;overflow:hidden;
+}
+.shared-turn-timer .timer-caption{font-size:10px;font-weight:900;letter-spacing:1px;color:#e6c66d;}
+.shared-turn-timer .timer-number{font-size:25px;line-height:1;color:#fff;font-variant-numeric:tabular-nums;min-width:30px;text-align:center;}
+.shared-turn-timer .timer-unit{font-size:11px;color:#c9b98d;margin-left:-7px;}
+.shared-turn-timer .timer-player{font-size:12px;color:#e7edf0;margin-left:auto;font-weight:700;}
+.shared-turn-timer .timer-track{position:absolute;left:0;right:0;bottom:0;height:3px;background:#ffffff16;}
+.shared-turn-timer .timer-track span{display:block;height:100%;background:#e8c96e;transition:width .1s linear;}
+.shared-turn-timer.urgent{border-color:#c84b4b;background:linear-gradient(100deg,#3b1719,#171d21 70%);}
+.shared-turn-timer.urgent .timer-number{color:#ff8585;}
+.shared-turn-timer.urgent .timer-track span{background:#ed6262;}
+@media(max-width:800px){.shared-turn-timer{min-height:40px;padding:6px 10px;gap:7px}.shared-turn-timer .timer-caption{font-size:9px}.shared-turn-timer .timer-number{font-size:22px}.shared-turn-timer .timer-player{font-size:10px}}
